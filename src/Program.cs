@@ -34,17 +34,12 @@ public sealed class AppSettings {
     public int RefreshSeconds=15;
     public bool LowBatteryAlerts=true;
     public int LowBatteryPercent=20;
-    public bool SidebarVisible=true;
-    public int? SidebarX;
-    public int? SidebarY;
-    public SidebarEdge SidebarDockEdge=SidebarEdge.None;
-    public bool SidebarTopAligned;
-    public bool SidebarTopBottomDocking=true;
+    public bool TaskbarDisplayVisible=true;
 }
 sealed class TrayApp:ApplicationContext {
     readonly NotifyIcon tray;
     readonly Flyout flyout;
-    readonly Sidebar sidebar;
+    readonly TaskbarBatteryDisplay taskbarDisplay;
     readonly System.Windows.Forms.Timer timer,trayPanelTimer;
     readonly BatteryMonitor monitor=new BatteryMonitor();
     readonly Dictionary<string,DateTime> lastAlert=new Dictionary<string,DateTime>();
@@ -61,12 +56,9 @@ sealed class TrayApp:ApplicationContext {
         folder=settingsFolder??AppDomain.CurrentDomain.BaseDirectory;
         settings=LoadSettings();IntPtr unused=dispatcher.Handle;
         flyout=new Flyout(previewMode);flyout.RefreshRequested+=delegate { Refresh(); };
-        sidebar=new Sidebar(previewMode);
-        sidebar.RestorePlacement(settings);
-        if(!settings.SidebarTopAligned) {sidebar.StorePlacement(settings);SaveSettings();}
-        sidebar.PositionCommitted+=delegate {RememberSidebarPosition();};
-        sidebar.RefreshRequested+=delegate {Refresh();};
-        sidebar.HideRequested+=delegate {SetSidebarVisible(false);};
+        taskbarDisplay=new TaskbarBatteryDisplay(previewMode);
+        taskbarDisplay.SetReadings(readings);
+        taskbarDisplay.SetEnabled(settings.TaskbarDisplayVisible);
         trayPanelTimer=new System.Windows.Forms.Timer {Interval=100};
         trayPanelTimer.Tick+=delegate {
             if(trayPanel!=IntPtr.Zero&&!PanelVisible(trayPanel))flyout.Hide();
@@ -87,30 +79,11 @@ sealed class TrayApp:ApplicationContext {
         timer=new System.Windows.Forms.Timer { Interval=settings.RefreshSeconds*1000 };timer.Tick+=delegate {Refresh();};timer.Start();
         SystemEvents.PowerModeChanged+=PowerChanged;
         SystemEvents.DisplaySettingsChanged+=DisplayChanged;
-        if(settings.SidebarVisible)sidebar.Show();
         Refresh();
         if(preview) { hoverAnchor=new Point(Screen.PrimaryScreen.WorkingArea.Right-300,Screen.PrimaryScreen.WorkingArea.Bottom);ShowFlyout(); }
     }
     void PowerChanged(object sender,PowerModeChangedEventArgs e) { if(e.Mode==PowerModes.Resume&&!disposed)try{dispatcher.BeginInvoke(new Action(Refresh));}catch(InvalidOperationException){} }
-    void DisplayChanged(object sender,EventArgs e) {
-        if(disposed)return;
-        try {dispatcher.BeginInvoke(new Action(delegate {
-            if(disposed)return;
-            sidebar.ConstrainToScreens();
-            RememberSidebarPosition();
-        }));}catch(InvalidOperationException){}
-    }
-    void RememberSidebarPosition() {
-        sidebar.StorePlacement(settings);SaveSettings();
-    }
-    void SetSidebarVisible(bool visible) {
-        settings.SidebarVisible=visible;
-        if(visible) {
-            sidebar.ConstrainToScreens();
-            sidebar.SetReadings(readings);sidebar.Show();
-        }else {sidebar.CollapseToTab();sidebar.Hide();}
-        RememberSidebarPosition();
-    }
+    void DisplayChanged(object sender,EventArgs e) {if(!disposed)try{dispatcher.BeginInvoke(new Action(taskbarDisplay.RefreshPosition));}catch(InvalidOperationException){}}
     AppSettings LoadSettings() {
         try { var s=new JavaScriptSerializer().Deserialize<AppSettings>(File.ReadAllText(Path.Combine(folder,"settings.json")));if(s==null)return new AppSettings();if(!new[]{10,15,30,60}.Contains(s.RefreshSeconds))s.RefreshSeconds=15;if(s.LowBatteryPercent<1||s.LowBatteryPercent>50)s.LowBatteryPercent=20;return s; }
         catch {return new AppSettings();}
@@ -120,16 +93,13 @@ sealed class TrayApp:ApplicationContext {
         var menu=new ContextMenuStrip();menu.Font=new Font("Microsoft YaHei UI",9);
         menu.Items.Add("外设电量",null,delegate { hoverAnchor=Cursor.Position;ShowFlyout(); });
         menu.Items.Add("立即刷新",null,delegate {Refresh();});menu.Items.Add(new ToolStripSeparator());
-        var showSidebar=new ToolStripMenuItem("显示侧边栏"){Checked=settings.SidebarVisible};
-        showSidebar.Click+=delegate {SetSidebarVisible(!settings.SidebarVisible);};
-        menu.Opening+=delegate {showSidebar.Checked=settings.SidebarVisible;};
-        menu.Items.Add(showSidebar);
-        menu.Items.Add("重置侧边栏位置",null,delegate {
-            sidebar.ResetPlacement();SetSidebarVisible(true);
-        });
-        var topBottomDocking=new ToolStripMenuItem("上下边界贴边"){Checked=settings.SidebarTopBottomDocking,CheckOnClick=true};
-        topBottomDocking.CheckedChanged+=delegate {sidebar.SetTopBottomDocking(topBottomDocking.Checked);};
-        menu.Items.Add(topBottomDocking);
+        var taskbarVisible=new ToolStripMenuItem("显示任务栏电量"){Checked=settings.TaskbarDisplayVisible,CheckOnClick=true};
+        taskbarVisible.CheckedChanged+=delegate {
+            settings.TaskbarDisplayVisible=taskbarVisible.Checked;
+            taskbarDisplay.SetEnabled(settings.TaskbarDisplayVisible);SaveSettings();
+        };
+        menu.Opening+=delegate {taskbarVisible.Checked=settings.TaskbarDisplayVisible;};
+        menu.Items.Add(taskbarVisible);
         menu.Items.Add(new ToolStripSeparator());
         var interval=new ToolStripMenuItem("刷新间隔");
         foreach(int seconds in new[]{10,15,30,60}) {
@@ -173,7 +143,7 @@ sealed class TrayApp:ApplicationContext {
                 }
             }
         } catch(Exception e) {try{File.WriteAllText(Path.Combine(folder,"last-error.txt"),e.ToString());}catch{}}
-        finally {busy=false;if(!disposed){flyout.SetReadings(readings);sidebar.SetReadings(readings);}}
+        finally {busy=false;if(!disposed){flyout.SetReadings(readings);taskbarDisplay.SetReadings(readings);}}
     }
     static Icon MakeIcon() {
         using(var bitmap=new Bitmap(32,32))using(var g=Graphics.FromImage(bitmap)) {
@@ -220,12 +190,11 @@ sealed class TrayApp:ApplicationContext {
         return new Rectangle(hoverAnchor.X-16,hoverAnchor.Y-16,32,32);
     }
     protected override void ExitThreadCore() {
-        RememberSidebarPosition();
         disposed=true;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.DisplaySettingsChanged-=DisplayChanged;
-        timer.Stop();trayPanelTimer.Stop();flyout.Hide();sidebar.Hide();tray.Visible=false;
+        timer.Stop();trayPanelTimer.Stop();flyout.Hide();taskbarDisplay.SetEnabled(false);tray.Visible=false;
         base.ExitThreadCore();
     }
-    protected override void Dispose(bool disposing) {if(disposing){disposed=true;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.DisplaySettingsChanged-=DisplayChanged;timer.Dispose();trayPanelTimer.Dispose();tray.Dispose();trayIcon.Dispose();flyout.Dispose();sidebar.Dispose();dispatcher.Dispose();}base.Dispose(disposing);}
+    protected override void Dispose(bool disposing) {if(disposing){disposed=true;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.DisplaySettingsChanged-=DisplayChanged;timer.Dispose();trayPanelTimer.Dispose();tray.Dispose();trayIcon.Dispose();flyout.Dispose();taskbarDisplay.Dispose();dispatcher.Dispose();}base.Dispose(disposing);}
 }
 sealed class Flyout:Form {
     List<BatteryReading> readings=new List<BatteryReading>();float scale=1;readonly bool preview;
