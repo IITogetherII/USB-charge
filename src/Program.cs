@@ -31,7 +31,7 @@ static class Program {
     }
 }
 public sealed class AppSettings {
-    public int RefreshSeconds=15;
+    public int RefreshSeconds=5;
     public bool LowBatteryAlerts=true;
     public int LowBatteryPercent=20;
     public bool TaskbarDisplayVisible=true;
@@ -40,14 +40,16 @@ sealed class TrayApp:ApplicationContext {
     readonly NotifyIcon tray;
     readonly Flyout flyout;
     readonly TaskbarBatteryDisplay taskbarDisplay;
-    readonly System.Windows.Forms.Timer timer,trayPanelTimer;
+    readonly System.Threading.Timer refreshTimer;
+    readonly System.Windows.Forms.Timer trayPanelTimer;
     readonly BatteryMonitor monitor=new BatteryMonitor();
     readonly Dictionary<string,DateTime> lastAlert=new Dictionary<string,DateTime>();
     readonly string folder;
     readonly Control dispatcher=new Control();
     readonly Icon trayIcon;
     AppSettings settings;
-    bool busy,disposed,preview;
+    bool busy,preview;
+    volatile bool disposed;
     IntPtr trayPanel=IntPtr.Zero;
     Point hoverAnchor;
     List<BatteryReading> readings=new List<BatteryReading>();
@@ -76,7 +78,12 @@ sealed class TrayApp:ApplicationContext {
         };
         flyout.Deactivate+=delegate {if(!preview&&!IconBounds().Contains(Cursor.Position))flyout.Hide();};
         tray.ContextMenuStrip=MakeMenu();
-        timer=new System.Windows.Forms.Timer { Interval=settings.RefreshSeconds*1000 };timer.Tick+=delegate {Refresh();};timer.Start();
+        refreshTimer=new System.Threading.Timer(delegate {
+            if(disposed)return;
+            try {dispatcher.BeginInvoke(new Action(Refresh));}
+            catch(ObjectDisposedException){}
+            catch(InvalidOperationException){}
+        },null,settings.RefreshSeconds*1000,settings.RefreshSeconds*1000);
         SystemEvents.PowerModeChanged+=PowerChanged;
         SystemEvents.DisplaySettingsChanged+=DisplayChanged;
         Refresh();
@@ -85,7 +92,7 @@ sealed class TrayApp:ApplicationContext {
     void PowerChanged(object sender,PowerModeChangedEventArgs e) { if(e.Mode==PowerModes.Resume&&!disposed)try{dispatcher.BeginInvoke(new Action(Refresh));}catch(InvalidOperationException){} }
     void DisplayChanged(object sender,EventArgs e) {if(!disposed)try{dispatcher.BeginInvoke(new Action(taskbarDisplay.RefreshPosition));}catch(InvalidOperationException){}}
     AppSettings LoadSettings() {
-        try { var s=new JavaScriptSerializer().Deserialize<AppSettings>(File.ReadAllText(Path.Combine(folder,"settings.json")));if(s==null)return new AppSettings();if(!new[]{10,15,30,60}.Contains(s.RefreshSeconds))s.RefreshSeconds=15;if(s.LowBatteryPercent<1||s.LowBatteryPercent>50)s.LowBatteryPercent=20;return s; }
+        try { var s=new JavaScriptSerializer().Deserialize<AppSettings>(File.ReadAllText(Path.Combine(folder,"settings.json")));if(s==null)return new AppSettings();if(!new[]{5,10,15,30,60}.Contains(s.RefreshSeconds))s.RefreshSeconds=5;if(s.LowBatteryPercent<1||s.LowBatteryPercent>50)s.LowBatteryPercent=20;return s; }
         catch {return new AppSettings();}
     }
     void SaveSettings() {try {File.WriteAllText(Path.Combine(folder,"settings.json"),new JavaScriptSerializer().Serialize(settings),Encoding.UTF8);}catch(Exception e){MessageBox.Show("设置保存失败："+e.Message,"外设电量");} }
@@ -102,9 +109,9 @@ sealed class TrayApp:ApplicationContext {
         menu.Items.Add(taskbarVisible);
         menu.Items.Add(new ToolStripSeparator());
         var interval=new ToolStripMenuItem("刷新间隔");
-        foreach(int seconds in new[]{10,15,30,60}) {
+        foreach(int seconds in new[]{5,10,15,30,60}) {
             int value=seconds;var item=new ToolStripMenuItem(seconds+" 秒"){Checked=settings.RefreshSeconds==seconds};
-            item.Click+=delegate {settings.RefreshSeconds=value;timer.Interval=value*1000;foreach(ToolStripMenuItem entry in interval.DropDownItems)entry.Checked=entry==item;SaveSettings();};interval.DropDownItems.Add(item);
+            item.Click+=delegate {settings.RefreshSeconds=value;refreshTimer.Change(value*1000,value*1000);foreach(ToolStripMenuItem entry in interval.DropDownItems)entry.Checked=entry==item;SaveSettings();};interval.DropDownItems.Add(item);
         }
         menu.Items.Add(interval);
         var alerts=new ToolStripMenuItem("电量 ≤"+settings.LowBatteryPercent+"% 时提醒"){Checked=settings.LowBatteryAlerts,CheckOnClick=true};
@@ -191,10 +198,10 @@ sealed class TrayApp:ApplicationContext {
     }
     protected override void ExitThreadCore() {
         disposed=true;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.DisplaySettingsChanged-=DisplayChanged;
-        timer.Stop();trayPanelTimer.Stop();flyout.Hide();taskbarDisplay.SetEnabled(false);tray.Visible=false;
+        refreshTimer.Change(Timeout.Infinite,Timeout.Infinite);trayPanelTimer.Stop();flyout.Hide();taskbarDisplay.SetEnabled(false);tray.Visible=false;
         base.ExitThreadCore();
     }
-    protected override void Dispose(bool disposing) {if(disposing){disposed=true;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.DisplaySettingsChanged-=DisplayChanged;timer.Dispose();trayPanelTimer.Dispose();tray.Dispose();trayIcon.Dispose();flyout.Dispose();taskbarDisplay.Dispose();dispatcher.Dispose();}base.Dispose(disposing);}
+    protected override void Dispose(bool disposing) {if(disposing){disposed=true;SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.DisplaySettingsChanged-=DisplayChanged;refreshTimer.Dispose();trayPanelTimer.Dispose();tray.Dispose();trayIcon.Dispose();flyout.Dispose();taskbarDisplay.Dispose();dispatcher.Dispose();}base.Dispose(disposing);}
 }
 sealed class Flyout:Form {
     List<BatteryReading> readings=new List<BatteryReading>();float scale=1;readonly bool preview;
